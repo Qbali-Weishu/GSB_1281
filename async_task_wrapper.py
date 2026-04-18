@@ -35,7 +35,7 @@ RETRYABLE_ERROR_TYPES: Tuple[Type[Exception], ...] = (
     asyncio.TimeoutError,
 )
 
-HTTP_RETRYABLE_STATUSES: Set[int] = {502, 503, 504, 429}
+HTTP_RETRYABLE_STATUSES: Set[int] = {500, 502, 503, 504, 429}
 
 
 class HTTPError(Exception):
@@ -57,7 +57,7 @@ class CircuitBreakerConfig:
     base_backoff_seconds: int = 1
     retryable_errors: Tuple[Type[Exception], ...] = field(default_factory=lambda: RETRYABLE_ERROR_TYPES)
     half_open_max_concurrent: int = 1
-    clear_window_on_recovery: bool = True
+    http_retryable_statuses: Set[int] = field(default_factory=lambda: HTTP_RETRYABLE_STATUSES.copy())
 
     def validate(self):
         if self.window_size < 2:
@@ -95,6 +95,13 @@ class CircuitOpenError(CircuitBreakerError):
 
 class HalfOpenLimitExceededError(CircuitBreakerError):
     pass
+
+
+@dataclass
+class ExecutionPermission:
+    can_execute: bool
+    reject_reason: Optional[str]
+    acquired_half_open_slot: bool
 
 
 class CircuitBreaker:
@@ -177,25 +184,49 @@ class CircuitBreaker:
         async with self._lock:
             self._transition(new_state, reason)
 
-    async def can_execute(self) -> Tuple[bool, Optional[str]]:
+    async def can_execute(self) -> ExecutionPermission:
         async with self._lock:
             if self._state == CircuitState.CLOSED:
-                return True, None
+                return ExecutionPermission(
+                    can_execute=True,
+                    reject_reason=None,
+                    acquired_half_open_slot=False
+                )
             
             elif self._state == CircuitState.OPEN:
                 if self._should_half_open():
                     self._transition(CircuitState.HALF_OPEN, TransitionReason.RECOVERY_TIMEOUT_EXPIRED)
-                    self._half_open_in_progress = 0
-                    return True, None
-                return False, REJECT_REASON_OPEN
+                    self._half_open_in_progress = 1
+                    return ExecutionPermission(
+                        can_execute=True,
+                        reject_reason=None,
+                        acquired_half_open_slot=True
+                    )
+                return ExecutionPermission(
+                    can_execute=False,
+                    reject_reason=REJECT_REASON_OPEN,
+                    acquired_half_open_slot=False
+                )
             
             elif self._state == CircuitState.HALF_OPEN:
                 if self._half_open_in_progress < self.config.half_open_max_concurrent:
                     self._half_open_in_progress += 1
-                    return True, None
-                return False, REJECT_REASON_HALF_OPEN_LIMIT
+                    return ExecutionPermission(
+                        can_execute=True,
+                        reject_reason=None,
+                        acquired_half_open_slot=True
+                    )
+                return ExecutionPermission(
+                    can_execute=False,
+                    reject_reason=REJECT_REASON_HALF_OPEN_LIMIT,
+                    acquired_half_open_slot=False
+                )
             
-            return True, None
+            return ExecutionPermission(
+                can_execute=True,
+                reject_reason=None,
+                acquired_half_open_slot=False
+            )
 
     async def _release_half_open_slot(self):
         async with self._lock:
@@ -207,8 +238,7 @@ class CircuitBreaker:
             self._stats.successful_requests += 1
             
             if self._state == CircuitState.HALF_OPEN:
-                if self.config.clear_window_on_recovery:
-                    self._failure_window.clear()
+                self._failure_window.clear()
                 self._transition(CircuitState.CLOSED, TransitionReason.RECOVERY_SUCCESSFUL)
             
             self._record_attempt(success=True)
@@ -258,6 +288,7 @@ class AsyncTaskWrapper:
         self.circuit_breaker = circuit_breaker or CircuitBreaker(config)
         self.config = self.circuit_breaker.config
         self._retryable_errors = self.config.retryable_errors
+        self._http_retryable_statuses = self.config.http_retryable_statuses
         
         self._logger = logging.getLogger("AsyncTaskWrapper")
 
@@ -266,7 +297,7 @@ class AsyncTaskWrapper:
             return False
         
         if isinstance(exception, HTTPError):
-            return exception.status_code in HTTP_RETRYABLE_STATUSES
+            return exception.status_code in self._http_retryable_statuses
         
         if isinstance(exception, self._retryable_errors):
             return True
@@ -279,25 +310,24 @@ class AsyncTaskWrapper:
 
         self.circuit_breaker.increment_total()
 
-        can_exec, reject_reason = await self.circuit_breaker.can_execute()
-        if not can_exec:
+        permission = await self.circuit_breaker.can_execute()
+        if not permission.can_execute:
             self.circuit_breaker.increment_rejected()
             potential_retries = self.config.max_retries + 1
             self.circuit_breaker.increment_retries_saved(potential_retries)
             
             stats = self.circuit_breaker.get_stats()
             self._logger.warning(
-                f"Request rejected: {reject_reason}. "
+                f"Request rejected: {permission.reject_reason}. "
                 f"Saved {potential_retries} potential calls. Stats: {stats}"
             )
             
-            if reject_reason == REJECT_REASON_OPEN:
+            if permission.reject_reason == REJECT_REASON_OPEN:
                 raise CircuitOpenError(f"Circuit breaker is {self.circuit_breaker.state.value}")
             else:
-                raise HalfOpenLimitExceededError(reject_reason)
+                raise HalfOpenLimitExceededError(permission.reject_reason)
 
-        acquired_half_open_slot = self.circuit_breaker.state == CircuitState.HALF_OPEN
-
+        acquired_half_open_slot = permission.acquired_half_open_slot
         last_exception = None
         retries_made = 0
         
