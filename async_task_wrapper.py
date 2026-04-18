@@ -13,6 +13,13 @@ class CircuitState(Enum):
     HALF_OPEN = "HALF_OPEN"
 
 
+class TransitionReason(str, Enum):
+    FAILURE_RATE_EXCEEDED = "failure rate exceeded threshold"
+    RECOVERY_TIMEOUT_EXPIRED = "recovery timeout expired"
+    RECOVERY_SUCCESSFUL = "recovery successful"
+    RECOVERY_FAILED = "recovery attempt failed"
+
+
 class RetryableError(Exception):
     pass
 
@@ -37,6 +44,10 @@ class HTTPError(Exception):
         super().__init__(f"HTTP {status_code}: {message}")
 
 
+REJECT_REASON_OPEN = "circuit is OPEN"
+REJECT_REASON_HALF_OPEN_LIMIT = "HALF_OPEN limit exceeded"
+
+
 @dataclass
 class CircuitBreakerConfig:
     window_size: int = 10
@@ -46,6 +57,7 @@ class CircuitBreakerConfig:
     base_backoff_seconds: int = 1
     retryable_errors: Tuple[Type[Exception], ...] = field(default_factory=lambda: RETRYABLE_ERROR_TYPES)
     half_open_max_concurrent: int = 1
+    clear_window_on_recovery: bool = True
 
     def validate(self):
         if self.window_size < 2:
@@ -95,20 +107,11 @@ class CircuitBreaker:
         self._open_at: float = 0.0
         self._lock: asyncio.Lock = asyncio.Lock()
         
-        self._half_open_semaphore: asyncio.Semaphore = asyncio.Semaphore(
-            self.config.half_open_max_concurrent
-        )
         self._half_open_in_progress: int = 0
         
         self._stats: CircuitBreakerStats = CircuitBreakerStats()
         
         self._logger = logging.getLogger("CircuitBreaker")
-        self._logger.setLevel(logging.INFO)
-        handler = logging.StreamHandler()
-        formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-        handler.setFormatter(formatter)
-        if not self._logger.handlers:
-            self._logger.addHandler(handler)
 
     @property
     def state(self) -> CircuitState:
@@ -136,7 +139,7 @@ class CircuitBreaker:
             return False
         return time.time() - self._open_at >= self.config.open_timeout_seconds
 
-    def _transition(self, new_state: CircuitState, reason: str = ""):
+    def _transition(self, new_state: CircuitState, reason: TransitionReason):
         old_state = self._state
         
         if old_state == new_state:
@@ -151,16 +154,13 @@ class CircuitBreaker:
             "from": old_state.value,
             "to": new_state.value,
             "timestamp": time.time(),
-            "reason": reason
+            "reason": reason.value
         }
         self._stats.state_transitions.append(transition_info)
         
-        if reason:
-            self._logger.info(
-                f"State transition: {old_state.value} -> {new_state.value} (reason: {reason})"
-            )
-        else:
-            self._logger.info(f"State transition: {old_state.value} -> {new_state.value}")
+        self._logger.info(
+            f"State transition: {old_state.value} -> {new_state.value} (reason: {reason.value})"
+        )
         
         if new_state == CircuitState.OPEN:
             self._logger.info(
@@ -173,7 +173,7 @@ class CircuitBreaker:
         elif new_state == CircuitState.CLOSED:
             self._logger.info("Circuit recovered to CLOSED state")
 
-    async def transition(self, new_state: CircuitState, reason: str = ""):
+    async def transition(self, new_state: CircuitState, reason: TransitionReason):
         async with self._lock:
             self._transition(new_state, reason)
 
@@ -184,40 +184,32 @@ class CircuitBreaker:
             
             elif self._state == CircuitState.OPEN:
                 if self._should_half_open():
-                    self._transition(CircuitState.HALF_OPEN, "recovery timeout expired")
+                    self._transition(CircuitState.HALF_OPEN, TransitionReason.RECOVERY_TIMEOUT_EXPIRED)
                     self._half_open_in_progress = 0
                     return True, None
-                return False, "circuit is OPEN"
+                return False, REJECT_REASON_OPEN
             
             elif self._state == CircuitState.HALF_OPEN:
                 if self._half_open_in_progress < self.config.half_open_max_concurrent:
                     self._half_open_in_progress += 1
                     return True, None
-                return False, "HALF_OPEN limit exceeded"
+                return False, REJECT_REASON_HALF_OPEN_LIMIT
             
             return True, None
 
-    async def acquire_half_open_slot(self) -> bool:
-        acquired = self._half_open_semaphore.locked()
-        if not acquired:
-            await self._half_open_semaphore.acquire()
-            return True
-        return False
-
-    def release_half_open_slot(self):
-        try:
-            self._half_open_semaphore.release()
-        except ValueError:
-            pass
+    async def _release_half_open_slot(self):
+        async with self._lock:
+            if self._half_open_in_progress > 0:
+                self._half_open_in_progress -= 1
 
     async def on_success(self):
         async with self._lock:
             self._stats.successful_requests += 1
             
             if self._state == CircuitState.HALF_OPEN:
-                self._failure_window.clear()
-                self._half_open_in_progress = 0
-                self._transition(CircuitState.CLOSED, "recovery successful")
+                if self.config.clear_window_on_recovery:
+                    self._failure_window.clear()
+                self._transition(CircuitState.CLOSED, TransitionReason.RECOVERY_SUCCESSFUL)
             
             self._record_attempt(success=True)
 
@@ -227,11 +219,10 @@ class CircuitBreaker:
             self._record_attempt(success=False)
             
             if self._state == CircuitState.HALF_OPEN:
-                self._half_open_in_progress = 0
-                self._transition(CircuitState.OPEN, "recovery attempt failed")
+                self._transition(CircuitState.OPEN, TransitionReason.RECOVERY_FAILED)
             elif self._state == CircuitState.CLOSED:
                 if self._should_open():
-                    self._transition(CircuitState.OPEN, "failure rate exceeded threshold")
+                    self._transition(CircuitState.OPEN, TransitionReason.FAILURE_RATE_EXCEEDED)
 
     def increment_rejected(self):
         self._stats.rejected_by_circuit += 1
@@ -269,12 +260,6 @@ class AsyncTaskWrapper:
         self._retryable_errors = self.config.retryable_errors
         
         self._logger = logging.getLogger("AsyncTaskWrapper")
-        self._logger.setLevel(logging.INFO)
-        if not self._logger.handlers:
-            handler = logging.StreamHandler()
-            formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-            handler.setFormatter(formatter)
-            self._logger.addHandler(handler)
 
     def _is_retryable(self, exception: Exception) -> bool:
         if isinstance(exception, NonRetryableError):
@@ -306,52 +291,59 @@ class AsyncTaskWrapper:
                 f"Saved {potential_retries} potential calls. Stats: {stats}"
             )
             
-            if reject_reason == "circuit is OPEN":
+            if reject_reason == REJECT_REASON_OPEN:
                 raise CircuitOpenError(f"Circuit breaker is {self.circuit_breaker.state.value}")
             else:
                 raise HalfOpenLimitExceededError(reject_reason)
 
+        acquired_half_open_slot = self.circuit_breaker.state == CircuitState.HALF_OPEN
+
         last_exception = None
         retries_made = 0
         
-        for attempt in range(1, self.config.max_retries + 2):
-            try:
-                self._logger.info(f"Attempt {attempt} of {self.config.max_retries + 1}")
-                result = await func(*args, **kwargs)
-                await self.circuit_breaker.on_success()
-                self._logger.info(f"Attempt {attempt} succeeded")
-                
-                if retries_made > 0:
-                    self.circuit_breaker.increment_retries(retries_made)
-                
-                return result, True
-
-            except Exception as e:
-                last_exception = e
-                self._logger.warning(f"Attempt {attempt} failed: {type(e).__name__}: {e}")
-
-                if not self._is_retryable(e):
-                    self._logger.warning(
-                        f"Error {type(e).__name__} is not retryable. "
-                        f"Not retrying. (retryable errors: {[err.__name__ for err in self._retryable_errors]})"
-                    )
-                    await self.circuit_breaker.on_failure()
+        try:
+            for attempt in range(1, self.config.max_retries + 2):
+                try:
+                    self._logger.info(f"Attempt {attempt} of {self.config.max_retries + 1}")
+                    result = await func(*args, **kwargs)
+                    await self.circuit_breaker.on_success()
+                    self._logger.info(f"Attempt {attempt} succeeded")
+                    
                     if retries_made > 0:
                         self.circuit_breaker.increment_retries(retries_made)
-                    raise
+                    
+                    return result, True
 
-                if attempt <= self.config.max_retries:
-                    retries_made += 1
-                    backoff = self.config.base_backoff_seconds * (2 ** (attempt - 1))
-                    self._logger.info(f"Retrying in {backoff}s (exponential backoff, attempt {attempt} of {self.config.max_retries})")
-                    await asyncio.sleep(backoff)
-                else:
-                    self._logger.error(f"All {self.config.max_retries + 1} attempts failed")
-                    await self.circuit_breaker.on_failure()
-                    if retries_made > 0:
-                        self.circuit_breaker.increment_retries(retries_made)
+                except Exception as e:
+                    last_exception = e
+                    self._logger.warning(f"Attempt {attempt} failed: {type(e).__name__}: {e}")
 
-        raise last_exception
+                    if not self._is_retryable(e):
+                        self._logger.warning(
+                            f"Error {type(e).__name__} is not retryable. "
+                            f"Not retrying. (retryable errors: {[err.__name__ for err in self._retryable_errors]})"
+                        )
+                        await self.circuit_breaker.on_failure()
+                        if retries_made > 0:
+                            self.circuit_breaker.increment_retries(retries_made)
+                        raise
+
+                    if attempt <= self.config.max_retries:
+                        retries_made += 1
+                        backoff = self.config.base_backoff_seconds * (2 ** (attempt - 1))
+                        self._logger.info(f"Retrying in {backoff}s (exponential backoff, attempt {attempt} of {self.config.max_retries})")
+                        await asyncio.sleep(backoff)
+                    else:
+                        self._logger.error(f"All {self.config.max_retries + 1} attempts failed")
+                        await self.circuit_breaker.on_failure()
+                        if retries_made > 0:
+                            self.circuit_breaker.increment_retries(retries_made)
+
+            raise last_exception
+        
+        finally:
+            if acquired_half_open_slot:
+                await self.circuit_breaker._release_half_open_slot()
 
     def get_stats(self) -> Dict[str, Any]:
         return self.circuit_breaker.get_stats()
